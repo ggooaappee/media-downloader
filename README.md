@@ -13,7 +13,17 @@ Windows 桌面版 `yt-dlp` 图形界面。先解析链接或完整播放列表�
 
 ## 下载发布版
 
-[下载最新 Windows 版本](https://github.com/ggooaappee/media-downloader/releases/latest)
+[下载一键安装包](https://github.com/ggooaappee/media-downloader/releases/latest)
+
+推荐使用 `MediaDownloader-1.1.0-Setup.exe`。安装包会：
+
+- 安装到当前用户目录，不需要管理员权限
+- 内置 `yt-dlp`、`ffmpeg`、`ffprobe` 和 Node.js
+- 创建桌面快捷方式和开始菜单入口
+- 在 Windows“应用和功能”中提供卸载入口
+
+同一 Release 也会提供免安装版 `媒体下载器.exe`。免安装版需要电脑上已经安装
+`yt-dlp`、`ffmpeg` 和 Node.js。
 
 ## 界面
 
@@ -39,3 +49,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 生成的程序位于 `outputs\媒体下载器.exe`。
 
 程序调用本机已安装的 `yt-dlp` 和 `ffmpeg`，不会把几百 MB 的 FFmpeg 一起打包。
+
+## 构建一键安装包
+
+先安装 Inno Setup 6，然后运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
+```
+
+安装包生成于 `outputs\MediaDownloader-1.1.0-Setup.exe`。

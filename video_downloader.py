@@ -125,7 +125,17 @@ def default_download_dir() -> Path:
     return downloads if downloads.exists() else Path.home()
 
 
+def application_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def locate_yt_dlp() -> Path | None:
+    bundled = application_dir() / "bin" / "yt-dlp.exe"
+    if bundled.is_file():
+        return bundled
+
     found = shutil.which("yt-dlp")
     if found:
         return Path(found)
@@ -142,6 +152,10 @@ def locate_yt_dlp() -> Path | None:
 
 
 def locate_ffmpeg() -> Path | None:
+    bundled = application_dir() / "bin" / "ffmpeg.exe"
+    if bundled.is_file():
+        return bundled
+
     found = shutil.which("ffmpeg")
     if found:
         return Path(found)
@@ -155,8 +169,21 @@ def locate_ffmpeg() -> Path | None:
 
 
 def locate_node() -> Path | None:
+    bundled = application_dir() / "bin" / "node.exe"
+    if bundled.is_file():
+        return bundled
+
     found = shutil.which("node")
     return Path(found) if found else None
+
+
+def tool_environment(node: Path | None) -> dict[str, str]:
+    environment = os.environ.copy()
+    if node:
+        environment["PATH"] = (
+            str(node.parent) + os.pathsep + environment.get("PATH", "")
+        )
+    return environment
 
 
 def video_format_expression(quality_key: str) -> str:
@@ -1343,6 +1370,7 @@ class VideoDownloaderApp(tk.Tk):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=tool_environment(node),
                 startupinfo=startupinfo,
                 creationflags=creationflags,
             )
@@ -1494,6 +1522,7 @@ class VideoDownloaderApp(tk.Tk):
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
+                    env=tool_environment(node),
                     startupinfo=startupinfo,
                     creationflags=creationflags,
                 )
