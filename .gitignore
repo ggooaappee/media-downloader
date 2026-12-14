@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+work/
+build/
+dist/
+*.spec
+
+# Build artifacts are attached to GitHub Releases instead of committed.
+outputs/*.exe
