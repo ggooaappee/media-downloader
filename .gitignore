@@ -8,3 +8,4 @@ dist/
 
 # Build artifacts are attached to GitHub Releases instead of committed.
 outputs/*.exe
+outputs/*.lnk

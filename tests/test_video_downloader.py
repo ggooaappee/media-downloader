@@ -2,16 +2,20 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from video_downloader import (
     MODE_AUDIO,
     MODE_VIDEO,
     DownloadRequest,
     MediaItem,
+    ParsedMedia,
     build_parse_command,
     build_yt_dlp_command,
+    enrich_soundcloud_items,
     format_duration,
     finalize_audio_metadata,
+    parse_failure_messages,
     parse_media_json,
     parse_progress_line,
     video_format_expression,
@@ -156,6 +160,88 @@ class ParseTests(unittest.TestCase):
         media = parse_media_json(json.dumps(payload), "https://example.com/single")
         self.assertFalse(media.is_playlist)
         self.assertEqual(len(media.items), 1)
+
+    def test_merge_full_metadata_with_failed_track(self) -> None:
+        flat_entries = [
+            {
+                "id": "1",
+                "title": None,
+                "url": "https://soundcloud.com/artist/playable",
+            },
+            {
+                "id": "2",
+                "title": None,
+                "url": "https://soundcloud.com/artist/protected",
+            },
+        ]
+        full_payload = {
+            "_type": "playlist",
+            "title": "Test Set",
+            "entries": [
+                {
+                    "id": "1",
+                    "title": "Playable Song",
+                    "webpage_url": "https://soundcloud.com/artist/playable",
+                    "uploader": "Artist",
+                    "thumbnail": "https://example.com/cover.jpg",
+                },
+                None,
+            ],
+        }
+        media = parse_media_json(
+            json.dumps(full_payload),
+            "https://soundcloud.com/artist/sets/test",
+            fallback_entries=flat_entries,
+            failure_messages={"2": "DRM 保护，无法下载"},
+        )
+        self.assertEqual(len(media.items), 2)
+        self.assertTrue(media.items[0].available)
+        self.assertEqual(media.items[0].title, "Playable Song")
+        self.assertFalse(media.items[1].available)
+        self.assertEqual(media.items[1].error, "DRM 保护，无法下载")
+
+    def test_soundcloud_oembed_fills_missing_title_and_cover(self) -> None:
+        media = ParsedMedia(
+            source_url="https://soundcloud.com/artist/sets/test",
+            title="Test Set",
+            items=(
+                MediaItem(
+                    index=1,
+                    title="12345",
+                    url="https://soundcloud.com/artist/song",
+                    duration=None,
+                    uploader="",
+                    album="Test Set",
+                    thumbnail=None,
+                    track_number=1,
+                    available=False,
+                    error="DRM 保护，无法下载",
+                ),
+            ),
+            is_playlist=True,
+        )
+        with patch(
+            "video_downloader.fetch_soundcloud_oembed",
+            return_value={
+                "title": "Song Title by Example Artist",
+                "author_name": "Example Artist",
+                "thumbnail_url": "https://example.com/cover.jpg",
+            },
+        ):
+            enriched = enrich_soundcloud_items(media)
+        self.assertEqual(enriched.items[0].title, "Song Title")
+        self.assertEqual(enriched.items[0].uploader, "Example Artist")
+        self.assertEqual(
+            enriched.items[0].thumbnail,
+            "https://example.com/cover.jpg",
+        )
+        self.assertFalse(enriched.items[0].available)
+
+    def test_failure_messages_are_friendly(self) -> None:
+        messages = parse_failure_messages(
+            "ERROR: [soundcloud] 1225099108: This video is DRM protected\n"
+        )
+        self.assertEqual(messages["1225099108"], "DRM 保护，无法下载")
 
     def test_format_duration(self) -> None:
         self.assertEqual(format_duration(65), "1:05")

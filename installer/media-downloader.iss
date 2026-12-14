@@ -1,5 +1,5 @@
 #define MyAppName "媒体下载器"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "ggooaappee"
 #define MyAppURL "https://github.com/ggooaappee/media-downloader"
 #define MyAppExeName "媒体下载器.exe"
@@ -39,7 +39,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 
 [Files]
-Source: "..\outputs\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\work\app-dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\work\installer-stage\bin\yt-dlp.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\work\installer-stage\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\work\installer-stage\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion

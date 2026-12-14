@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import queue
@@ -8,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +20,7 @@ from tkinter import filedialog, messagebox, ttk
 
 
 APP_TITLE = "媒体下载面板"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 COLORS = {
     "bg": "#F3F6F9",
@@ -77,6 +80,8 @@ class MediaItem:
     album: str | None
     thumbnail: str | None
     track_number: int | None
+    available: bool = True
+    error: str | None = None
 
     @property
     def artist(self) -> str:
@@ -205,11 +210,11 @@ def build_parse_command(
     cookie_browser: str | None = None,
     parse_playlist: bool = True,
     node: Path | None = None,
+    flat_playlist: bool = True,
 ) -> list[str]:
     command = [
         str(yt_dlp),
         "--dump-single-json",
-        "--flat-playlist",
         "--skip-download",
         "--ignore-errors",
         "--no-warnings",
@@ -218,6 +223,8 @@ def build_parse_command(
         "utf-8",
         "--yes-playlist" if parse_playlist else "--no-playlist",
     ]
+    if flat_playlist:
+        command.append("--flat-playlist")
     if node:
         command.extend(["--js-runtimes", "node"])
     if cookie_browser:
@@ -245,11 +252,48 @@ def _entry_thumbnail(entry: dict[str, Any]) -> str | None:
     return valid[-1]["url"]
 
 
-def parse_media_json(raw_json: str, source_url: str) -> ParsedMedia:
+def parse_media_json(
+    raw_json: str,
+    source_url: str,
+    *,
+    fallback_entries: list[dict[str, Any]] | None = None,
+    failure_messages: dict[str, str] | None = None,
+) -> ParsedMedia:
     data = json.loads(raw_json.lstrip("\ufeff"))
     entries = data.get("entries")
     is_playlist = data.get("_type") == "playlist" or isinstance(entries, list)
-    entry_list = entries if isinstance(entries, list) else [data]
+    entry_list = list(entries) if isinstance(entries, list) else [data]
+
+    if fallback_entries is not None:
+        fallback_entries = list(fallback_entries)
+        merged_entries: list[dict[str, Any]] = []
+        for index in range(max(len(entry_list), len(fallback_entries))):
+            base = (
+                fallback_entries[index]
+                if index < len(fallback_entries)
+                and isinstance(fallback_entries[index], dict)
+                else {}
+            )
+            full_entry = entry_list[index] if index < len(entry_list) else None
+            if isinstance(full_entry, dict):
+                merged = dict(base)
+                merged.update(
+                    {
+                        key: value
+                        for key, value in full_entry.items()
+                        if value not in (None, "", [], {})
+                    }
+                )
+                merged["_available"] = True
+            else:
+                merged = dict(base)
+                item_id = str(base.get("id") or "")
+                merged["_available"] = False
+                merged["_error"] = (
+                    failure_messages or {}
+                ).get(item_id, "来源未返回可播放格式")
+            merged_entries.append(merged)
+        entry_list = merged_entries
 
     items: list[MediaItem] = []
     for fallback_index, entry in enumerate(entry_list, start=1):
@@ -301,6 +345,8 @@ def parse_media_json(raw_json: str, source_url: str) -> ParsedMedia:
                 album=str(album) if album else None,
                 thumbnail=_entry_thumbnail(entry),
                 track_number=track_number,
+                available=bool(entry.get("_available", True)),
+                error=str(entry["_error"]) if entry.get("_error") else None,
             )
         )
 
@@ -321,6 +367,98 @@ def format_duration(seconds: int | None) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def parse_failure_messages(stderr: str) -> dict[str, str]:
+    messages: dict[str, str] = {}
+    for item_id, message in re.findall(
+        r"ERROR:\s+\[[^\]]+\]\s+([^:\s]+):\s+(.+)",
+        stderr,
+    ):
+        clean = message.strip()
+        lowered = clean.lower()
+        if "drm protected" in lowered:
+            clean = "DRM 保护，无法下载"
+        elif "not available" in lowered or "unavailable" in lowered:
+            clean = "歌曲不可用"
+        elif "private" in lowered:
+            clean = "私密歌曲，无法访问"
+        messages[item_id] = clean
+    return messages
+
+
+def _needs_full_playlist_metadata(raw_json: str) -> bool:
+    data = json.loads(raw_json.lstrip("\ufeff"))
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return True
+        item_url = str(entry.get("url") or "")
+        if not entry.get("title") or "api-v2.soundcloud.com/tracks/" in item_url:
+            return True
+    return False
+
+
+def fetch_soundcloud_oembed(track_url: str) -> dict[str, Any] | None:
+    parsed = urllib.parse.urlparse(track_url)
+    if not parsed.netloc.lower().endswith("soundcloud.com"):
+        return None
+    query = urllib.parse.urlencode(
+        {"format": "json", "url": track_url}
+    )
+    request = urllib.request.Request(
+        f"https://soundcloud.com/oembed?{query}",
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def enrich_soundcloud_items(
+    media: ParsedMedia,
+) -> ParsedMedia:
+    if "soundcloud.com" not in media.source_url.lower():
+        return media
+
+    def preview_url(url: str | None) -> str | None:
+        if not url:
+            return None
+        return re.sub(
+            r"-(?:original|t\d+x\d+)\.(jpg|jpeg|png|webp)(\?.*)?$",
+            r"-t500x500.\1\2",
+            url,
+            flags=re.IGNORECASE,
+        )
+
+    enriched: list[MediaItem] = []
+    for item in media.items:
+        needs_title = not item.title or item.title.isdigit()
+        if not needs_title and item.thumbnail:
+            enriched.append(replace(item, thumbnail=preview_url(item.thumbnail)))
+            continue
+
+        data = fetch_soundcloud_oembed(item.url) or {}
+        title = str(data.get("title") or item.title)
+        uploader = str(data.get("author_name") or item.uploader)
+        if uploader and title.endswith(f" by {uploader}"):
+            title = title[: -(len(uploader) + 4)]
+        enriched.append(
+            replace(
+                item,
+                title=title,
+                uploader=uploader or item.uploader,
+                thumbnail=preview_url(
+                    str(data.get("thumbnail_url") or item.thumbnail or "")
+                ),
+            )
+        )
+
+    return replace(media, items=tuple(enriched))
 
 
 def build_yt_dlp_command(
@@ -606,10 +744,16 @@ class TrackSelectionDialog(tk.Toplevel):
         self.result: tuple[MediaItem, ...] | None = None
         self.selected_items: set[MediaItem] = set()
         self.items_by_iid: dict[str, MediaItem] = {}
+        self.preview_item: MediaItem | None = None
+        self.cover_photo: Any = None
+        self.cover_token = 0
+        self.cover_cache: dict[str, Any] = {}
+        self.cover_queue: queue.Queue[tuple[int, Any, str | None]] = queue.Queue()
+        self.last_cover_error: str | None = None
 
         self.title("选择要下载的曲目")
-        self.geometry("980x650")
-        self.minsize(760, 520)
+        self.geometry("1140x680")
+        self.minsize(900, 580)
         self.configure(background=COLORS["bg"])
         self.transient(parent)
         self.grab_set()
@@ -647,7 +791,11 @@ class TrackSelectionDialog(tk.Toplevel):
         ).grid(row=0, column=0, sticky="ew")
         tk.Label(
             container,
-            text=f"共 {len(media.items)} 首，点击曲目切换选择",
+            text=(
+                f"共 {len(media.items)} 首，"
+                f"可下载 {sum(1 for item in media.items if item.available)} 首，"
+                "点击曲目查看封面并切换选择"
+            ),
             background=COLORS["surface"],
             foreground=COLORS["muted"],
             font=(FONT, 9),
@@ -686,14 +834,20 @@ class TrackSelectionDialog(tk.Toplevel):
             compact=True,
         ).grid(row=0, column=2, padx=(7, 0))
 
-        tree_frame = tk.Frame(container, background=COLORS["surface"])
-        tree_frame.grid(row=3, column=0, sticky="nsew")
+        content = tk.Frame(container, background=COLORS["surface"])
+        content.grid(row=3, column=0, sticky="nsew")
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_columnconfigure(1, minsize=218)
+        content.grid_rowconfigure(0, weight=1)
+
+        tree_frame = tk.Frame(content, background=COLORS["surface"])
+        tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         tree_frame.grid_columnconfigure(0, weight=1)
         tree_frame.grid_rowconfigure(0, weight=1)
 
         self.tree = ttk.Treeview(
             tree_frame,
-            columns=("pick", "index", "title", "duration", "artist", "album"),
+            columns=("pick", "index", "title", "duration", "artist", "status"),
             show="headings",
             selectmode="none",
             style="Track.Treeview",
@@ -704,19 +858,20 @@ class TrackSelectionDialog(tk.Toplevel):
             "title": "歌曲 / 视频",
             "duration": "时长",
             "artist": "歌手 / 作者",
-            "album": "专辑",
+            "status": "状态",
         }
         for column, heading in headings.items():
             self.tree.heading(column, text=heading)
 
-        self.tree.column("pick", width=54, minwidth=54, anchor="center", stretch=False)
-        self.tree.column("index", width=54, minwidth=54, anchor="center", stretch=False)
-        self.tree.column("title", width=360, minwidth=220, anchor="w")
+        self.tree.column("pick", width=48, minwidth=48, anchor="center", stretch=False)
+        self.tree.column("index", width=48, minwidth=48, anchor="center", stretch=False)
+        self.tree.column("title", width=300, minwidth=190, anchor="w")
         self.tree.column(
-            "duration", width=78, minwidth=78, anchor="center", stretch=False
+            "duration", width=68, minwidth=68, anchor="center", stretch=False
         )
-        self.tree.column("artist", width=180, minwidth=120, anchor="w")
-        self.tree.column("album", width=180, minwidth=120, anchor="w")
+        self.tree.column("artist", width=138, minwidth=100, anchor="w")
+        self.tree.column("status", width=112, minwidth=96, anchor="center", stretch=False)
+        self.tree.tag_configure("unavailable", foreground=COLORS["danger"])
         self.tree.grid(row=0, column=0, sticky="nsew")
 
         scrollbar = ttk.Scrollbar(
@@ -727,6 +882,89 @@ class TrackSelectionDialog(tk.Toplevel):
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<Control-a>", lambda _event: self._select_visible())
         self.tree.bind("<Escape>", lambda _event: self._cancel())
+
+        preview = tk.Frame(
+            content,
+            background="#F8FAFC",
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=14,
+            pady=14,
+        )
+        preview.grid(row=0, column=1, sticky="ns")
+
+        tk.Label(
+            preview,
+            text="封面预览",
+            background="#F8FAFC",
+            foreground=COLORS["muted"],
+            font=(FONT, 9, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+
+        cover_holder = tk.Frame(
+            preview,
+            width=190,
+            height=190,
+            background=COLORS["surface_alt"],
+        )
+        cover_holder.pack(fill="x", pady=(10, 13))
+        cover_holder.pack_propagate(False)
+        self.cover_label = tk.Label(
+            cover_holder,
+            text="选择曲目查看封面",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["muted"],
+            font=(FONT, 9),
+        )
+        self.cover_label.pack(fill="both", expand=True)
+
+        self.preview_title_var = tk.StringVar(value="")
+        self.preview_artist_var = tk.StringVar(value="")
+        self.preview_album_var = tk.StringVar(value="")
+        self.preview_status_var = tk.StringVar(value="")
+
+        tk.Label(
+            preview,
+            textvariable=self.preview_title_var,
+            background="#F8FAFC",
+            foreground=COLORS["ink"],
+            font=(FONT, 10, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=190,
+        ).pack(fill="x")
+        tk.Label(
+            preview,
+            textvariable=self.preview_artist_var,
+            background="#F8FAFC",
+            foreground=COLORS["muted"],
+            font=(FONT, 9),
+            anchor="w",
+            justify="left",
+            wraplength=190,
+        ).pack(fill="x", pady=(8, 0))
+        tk.Label(
+            preview,
+            textvariable=self.preview_album_var,
+            background="#F8FAFC",
+            foreground=COLORS["muted"],
+            font=(FONT, 9),
+            anchor="w",
+            justify="left",
+            wraplength=190,
+        ).pack(fill="x", pady=(4, 0))
+        self.preview_status_label = tk.Label(
+            preview,
+            textvariable=self.preview_status_var,
+            background="#F8FAFC",
+            foreground=COLORS["success"],
+            font=(FONT, 9, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=190,
+        )
+        self.preview_status_label.pack(fill="x", pady=(12, 0))
 
         footer = tk.Frame(container, background=COLORS["surface"])
         footer.grid(row=4, column=0, sticky="ew", pady=(16, 0))
@@ -757,6 +995,7 @@ class TrackSelectionDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _event: self._cancel())
         self.after(30, self._center)
         self.after(80, search_entry.focus_set)
+        self.after(80, self._poll_cover_queue)
 
     def _center(self) -> None:
         self.update_idletasks()
@@ -775,13 +1014,17 @@ class TrackSelectionDialog(tk.Toplevel):
             item
             for item in self.media.items
             if query
-            in f"{item.title} {item.artist} {item.album or ''}".casefold()
+            in (
+                f"{item.title} {item.artist} {item.album or ''} "
+                f"{item.error or ''}"
+            ).casefold()
         ]
 
     def _populate(self) -> None:
         self.tree.delete(*self.tree.get_children())
         self.items_by_iid.clear()
-        for sequence, item in enumerate(self._visible_items()):
+        visible_items = self._visible_items()
+        for sequence, item in enumerate(visible_items):
             iid = f"item-{sequence}"
             self.items_by_iid[iid] = item
             self.tree.insert(
@@ -794,9 +1037,14 @@ class TrackSelectionDialog(tk.Toplevel):
                     item.title,
                     format_duration(item.duration),
                     item.artist,
-                    item.album or "",
+                    "可下载" if item.available else (item.error or "不可下载"),
                 ),
+                tags=() if item.available else ("unavailable",),
             )
+        if visible_items and self.preview_item not in visible_items:
+            self.preview_item = visible_items[0]
+        if self.preview_item:
+            self._show_item_details(self.preview_item)
         self._update_selection_label()
 
     def _on_tree_click(self, event: tk.Event) -> None:
@@ -805,6 +1053,11 @@ class TrackSelectionDialog(tk.Toplevel):
             return
         item = self.items_by_iid.get(row_id)
         if not item:
+            return
+        self.preview_item = item
+        self._show_item_details(item)
+        if not item.available:
+            self.bell()
             return
         if item in self.selected_items:
             self.selected_items.remove(item)
@@ -816,7 +1069,9 @@ class TrackSelectionDialog(tk.Toplevel):
         self._update_selection_label()
 
     def _select_visible(self) -> None:
-        self.selected_items.update(self._visible_items())
+        self.selected_items.update(
+            item for item in self._visible_items() if item.available
+        )
         self._populate()
 
     def _clear_visible(self) -> None:
@@ -824,9 +1079,84 @@ class TrackSelectionDialog(tk.Toplevel):
         self._populate()
 
     def _update_selection_label(self) -> None:
+        blocked = sum(1 for item in self.media.items if not item.available)
+        suffix = f"，{blocked} 首不可下载" if blocked else ""
         self.selection_var.set(
-            f"已选择 {len(self.selected_items)} / {len(self.media.items)} 首"
+            f"已选择 {len(self.selected_items)} / {len(self.media.items)} 首{suffix}"
         )
+
+    def _show_item_details(self, item: MediaItem) -> None:
+        self.preview_title_var.set(item.title)
+        self.preview_artist_var.set(f"歌手 / 作者：{item.artist}")
+        self.preview_album_var.set(f"专辑：{item.album or '来源未提供'}")
+        if item.available:
+            self.preview_status_var.set("可下载")
+            self.preview_status_label.configure(foreground=COLORS["success"])
+        else:
+            self.preview_status_var.set(item.error or "不可下载")
+            self.preview_status_label.configure(foreground=COLORS["danger"])
+
+        self.cover_token += 1
+        token = self.cover_token
+        if not item.thumbnail:
+            self.cover_photo = None
+            self.cover_label.configure(image="", text="来源没有封面")
+            return
+        if item.thumbnail in self.cover_cache:
+            self._apply_cover(token, self.cover_cache[item.thumbnail], None)
+            return
+
+        self.cover_photo = None
+        self.cover_label.configure(image="", text="正在加载封面...")
+        threading.Thread(
+            target=self._load_cover,
+            args=(item.thumbnail, token),
+            daemon=True,
+        ).start()
+
+    def _load_cover(self, url: str, token: int) -> None:
+        try:
+            from PIL import Image
+
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                image = Image.open(io.BytesIO(response.read())).convert("RGBA")
+            image.thumbnail((186, 186))
+            self.cover_cache[url] = image
+            self.cover_queue.put((token, image, None))
+        except Exception as exc:
+            self.cover_queue.put((token, None, str(exc)))
+
+    def _poll_cover_queue(self) -> None:
+        try:
+            while True:
+                token, image, error = self.cover_queue.get_nowait()
+                self._apply_cover(token, image, error)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(80, self._poll_cover_queue)
+
+    def _apply_cover(
+        self,
+        token: int,
+        image: Any,
+        error: str | None,
+    ) -> None:
+        if token != self.cover_token or not self.winfo_exists():
+            return
+        if image is None:
+            self.last_cover_error = error
+            self.cover_photo = None
+            self.cover_label.configure(image="", text="封面加载失败")
+            return
+        from PIL import ImageTk
+
+        self.cover_photo = ImageTk.PhotoImage(image, master=self)
+        self.cover_label.configure(image=self.cover_photo, text="")
 
     def _confirm(self) -> None:
         if not self.selected_items:
@@ -1344,14 +1674,6 @@ class VideoDownloaderApp(tk.Tk):
         parse_playlist: bool,
         node: Path | None,
     ) -> None:
-        command = build_parse_command(
-            url,
-            yt_dlp,
-            cookie_browser=cookie_browser,
-            parse_playlist=parse_playlist,
-            node=node,
-        )
-
         startupinfo = None
         creationflags = 0
         if os.name == "nt":
@@ -1362,7 +1684,7 @@ class VideoDownloaderApp(tk.Tk):
                 subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
             )
 
-        try:
+        def run_capture(command: list[str]) -> tuple[str, str, int] | None:
             self.process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -1376,27 +1698,80 @@ class VideoDownloaderApp(tk.Tk):
             )
             output, error_output = self.process.communicate()
             return_code = self.process.returncode
-
+            self.process = None
             if self.cancel_requested:
+                return None
+            return output, error_output, return_code
+
+        try:
+            flat_command = build_parse_command(
+                url,
+                yt_dlp,
+                cookie_browser=cookie_browser,
+                parse_playlist=parse_playlist,
+                node=node,
+                flat_playlist=True,
+            )
+            flat_result = run_capture(flat_command)
+            if flat_result is None:
                 self.event_queue.put(("parse_cancelled", None))
                 return
+            flat_output, flat_error, flat_code = flat_result
 
-            if output.lstrip().startswith("{"):
-                try:
-                    media = parse_media_json(output, url)
-                    self.event_queue.put(("parsed", media))
-                    return
-                except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                    self.event_queue.put(
-                        ("parse_error", f"解析结果无法读取：{exc}")
-                    )
-                    return
+            if not flat_output.lstrip().startswith("{"):
+                details = (
+                    (flat_error or flat_output).strip()[-1200:]
+                    or f"yt-dlp 退出代码：{flat_code}"
+                )
+                self.event_queue.put(("parse_error", details))
+                return
 
-            details = (
-                (error_output or output).strip()[-1200:]
-                or f"yt-dlp 退出代码：{return_code}"
+            output = flat_output
+            error_output = flat_error
+            fallback_entries: list[dict[str, Any]] | None = None
+            failure_messages: dict[str, str] = {}
+
+            if _needs_full_playlist_metadata(flat_output):
+                self.event_queue.put(
+                    ("log", "正在读取完整歌曲名称、作者和封面...")
+                )
+                full_command = build_parse_command(
+                    url,
+                    yt_dlp,
+                    cookie_browser=cookie_browser,
+                    parse_playlist=parse_playlist,
+                    node=node,
+                    flat_playlist=False,
+                )
+                full_result = run_capture(full_command)
+                if full_result is None:
+                    self.event_queue.put(("parse_cancelled", None))
+                    return
+                full_output, full_error, _full_code = full_result
+                flat_data = json.loads(flat_output.lstrip("\ufeff"))
+                raw_entries = flat_data.get("entries")
+                if isinstance(raw_entries, list):
+                    fallback_entries = [
+                        entry if isinstance(entry, dict) else {}
+                        for entry in raw_entries
+                    ]
+                failure_messages = parse_failure_messages(full_error)
+                if full_output.lstrip().startswith("{"):
+                    output = full_output
+                    error_output = full_error
+
+            media = parse_media_json(
+                output,
+                url,
+                fallback_entries=fallback_entries,
+                failure_messages=failure_messages,
             )
-            self.event_queue.put(("parse_error", details))
+            media = enrich_soundcloud_items(media)
+            self.event_queue.put(("parsed", media))
+            return
+
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            self.event_queue.put(("parse_error", f"解析结果无法读取：{exc}"))
         except Exception as exc:
             self.event_queue.put(("parse_error", str(exc)))
         finally:
@@ -1412,10 +1787,19 @@ class VideoDownloaderApp(tk.Tk):
             self._show_parse_error("没有解析到可下载的曲目。")
             return
 
-        self.status_var.set(f"解析完成：{len(media.items)} 首")
-        self.detail_var.set("请在曲目列表中选择要下载的内容")
+        playable_count = sum(1 for item in media.items if item.available)
+        blocked_count = len(media.items) - playable_count
+        self.status_var.set(f"解析完成：可下载 {playable_count} 首")
+        if blocked_count:
+            self.detail_var.set(
+                f"另有 {blocked_count} 首受 DRM 限制或不可用，列表中已标注"
+            )
+        else:
+            self.detail_var.set("请在曲目列表中选择要下载的内容")
         self._set_environment_state("选择曲目", "accent")
         self._append_log(f"解析完成：{len(media.items)} 首")
+        if blocked_count:
+            self._append_log(f"其中 {blocked_count} 首受 DRM 限制或不可用")
 
         dialog = TrackSelectionDialog(self, media)
         self.wait_window(dialog)

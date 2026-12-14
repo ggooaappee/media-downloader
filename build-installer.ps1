@@ -8,6 +8,10 @@ if ($LASTEXITCODE -ne 0) {
     throw "Application build failed."
 }
 
+Copy-Item -LiteralPath (Join-Path $root "work\app-dist\媒体下载器.exe") `
+    -Destination (Join-Path $root "outputs\MediaDownloader-1.1.1-Portable.exe") `
+    -Force
+
 $isccCandidates = @(
     (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -59,9 +63,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
 }
 
-$installer = Join-Path $root "outputs\MediaDownloader-1.1.0-Setup.exe"
+$installer = Join-Path $root "outputs\MediaDownloader-1.1.1-Setup.exe"
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
-"$hash  MediaDownloader-1.1.0-Setup.exe" |
+"$hash  MediaDownloader-1.1.1-Setup.exe" |
     Set-Content -LiteralPath (Join-Path $root "outputs\安装包SHA256.txt") -Encoding ascii
 
 Write-Host "Installer built: $installer"

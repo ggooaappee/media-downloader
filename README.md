@@ -3,6 +3,9 @@
 Windows 桌面版 `yt-dlp` 图形界面。先解析链接或完整播放列表，再选择需要下载的曲目：
 
 - 完整播放列表曲目列表、搜索、全选和逐首选择
+- 曲目列表显示真实歌曲名，点击可预览封面、作者和专辑
+- SoundCloud 等来源会读取完整元数据，不显示数字 ID
+- DRM 保护或不可用歌曲会保留在列表中并明确标注，不能误选
 - 视频画质 `最佳 / 1080P / 720P / 480P`
 - MP3 品质 `320 / 256 / 192 kbps`
 - 封面、标题、歌手、专辑、曲目号写入 MP3 标签
@@ -15,7 +18,7 @@ Windows 桌面版 `yt-dlp` 图形界面。先解析链接或完整播放列表�
 
 [下载一键安装包](https://github.com/ggooaappee/media-downloader/releases/latest)
 
-推荐使用 `MediaDownloader-1.1.0-Setup.exe`。安装包会：
+推荐使用 `MediaDownloader-1.1.1-Setup.exe`。安装包会：
 
 - 安装到当前用户目录，不需要管理员权限
 - 内置 `yt-dlp`、`ffmpeg`、`ffprobe` 和 Node.js
@@ -46,7 +49,7 @@ python -m pip install --upgrade pyinstaller
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-生成的程序位于 `outputs\媒体下载器.exe`。
+生成的程序位于 `work\app-dist\媒体下载器.exe`。
 
 程序调用本机已安装的 `yt-dlp` 和 `ffmpeg`，不会把几百 MB 的 FFmpeg 一起打包。
 
@@ -58,4 +61,4 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 ```
 
-安装包生成于 `outputs\MediaDownloader-1.1.0-Setup.exe`。
+安装包生成于 `outputs\MediaDownloader-1.1.1-Setup.exe`。
